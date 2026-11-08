@@ -21,7 +21,7 @@ import { power_user } from '../../../power-user.js';
 import EventSourceStream from '../../../sse-stream.js';
 import { Popup, POPUP_TYPE, POPUP_RESULT } from '../../../popup.js';
 
-const VERSION = '1.0.2';
+const VERSION = '1.1.0';
 const LOG = '[BG]';
 const MODULE = 'bgGen';
 const API = '/api/plugins/bg-gen';
@@ -41,6 +41,7 @@ extension_settings[MODULE] ??= {};
 const settings = extension_settings[MODULE];
 settings.enabled ??= true;
 settings.notify ??= true;
+settings.warnOutcome ??= true;
 
 // ------------------------------------------------------------------ state
 
@@ -301,6 +302,39 @@ function safe(fn) {
     try { return fn(); } catch { return null; }
 }
 
+// ------------------------------------------------------------------ upstream outcome (why did the reply end?)
+
+/** 服务端插件解析上游返回流得到的结束原因（outcome.code）对应的说明 */
+const OUTCOME_TEXT = {
+    max_tokens: '输出达到了最大长度上限，后面的内容被截断了。可以调大「最大回复长度」后重新生成，或点「继续」。',
+    refusal: '模型在输出途中主动结束了这次回复（stop_reason: refusal，接口的安全机制）。',
+    filtered: '输出被接口的内容过滤截断了。',
+    context: '超出了模型的上下文窗口，输出被截断。',
+    error: '上游在输出途中报错，回复不完整。',
+    incomplete: '上游连接在输出途中断开（没有收到结束标记），回复不完整。',
+    other: '输出没有正常结束。',
+};
+const outcomeWarned = new Set();
+
+/**
+ * 回复异常结束（被截断、报错、被拦截）时提示原因。SillyTavern 自己不处理流里的 stop_reason / error 事件，
+ * 只会默默保留已收到的半截内容。
+ * @param {string} id 任务 ID（同一任务只提示一次）
+ * @param {any} outcome 服务端返回的 outcome
+ * @param {string} [label] 聊天名
+ */
+function warnOutcome(id, outcome, label = '') {
+    if (!settings.warnOutcome || !outcome || !OUTCOME_TEXT[outcome.code] || outcomeWarned.has(id)) return;
+    outcomeWarned.add(id);
+    const detail = [outcome.stop && `结束原因：${outcome.stop}`, outcome.error && `错误：${outcome.error}`].filter(Boolean).join('；');
+    console.warn(LOG, 'reply ended abnormally', id, outcome);
+    toastr.warning(
+        `${label ? `「${esc(label)}」` : ''}${OUTCOME_TEXT[outcome.code]}${detail ? `<br><small>${esc(detail)}</small>` : ''}<br>已收到的部分已保留，可以重新生成。`,
+        '后台生成：回复不完整',
+        { timeOut: 30000, extendedTimeOut: 10000, closeButton: true, escapeHtml: false },
+    );
+}
+
 // ------------------------------------------------------------------ relay job (this page's own request)
 
 class RelayJob {
@@ -451,7 +485,7 @@ class RelayJob {
                 const status = await this.fetchStatus();
                 if (this.state !== 'streaming') return;
                 if (status?.owner && status.owner !== clientId) return this.lose(controller);
-                if (status && status.state !== 'running' && this.received >= status.length) return this.complete(controller);
+                if (status && status.state !== 'running' && this.received >= status.length) return this.complete(controller, status);
             }
             try {
                 const res = await this.open(false);
@@ -502,10 +536,12 @@ class RelayJob {
         }
     }
 
-    complete(controller) {
+    complete(controller, status = null) {
         this.state = 'finished';
         this.stopWatchdog();
         try { controller.close(); } catch { /* ignore */ }
+        // 错误响应由页面像原版一样直接提示；正常响应但中途被截断 / 报错的，提示一下原因
+        if (!(this.head?.status >= 400)) warnOutcome(this.id, status?.outcome);
         // 辅助请求、或者错误响应（页面会像原版一样直接提示错误）：不需要事后补写
         if (this.meta.kind !== 'main' || this.head?.status >= 400) {
             this.ack();
@@ -953,6 +989,7 @@ async function applyJob(job, { partial = null } = {}) {
     }
     if (!parsed.text && !parsed.reasoning) {
         toastr.warning(`「${meta.chat?.label ?? ''}」的后台生成没有返回内容。`, '后台生成');
+        if (!partial) warnOutcome(job.id, job.outcome, meta.chat?.label);
         await ackJob(job.id);
         return;
     }
@@ -975,6 +1012,8 @@ async function applyJob(job, { partial = null } = {}) {
     await finalizeInto(job, parsed, plan.mode);
     await ackJob(job.id);
     if (settings.notify) toastr.success('页面关闭期间生成的回复已补上。', '后台生成', { timeOut: 3000 });
+    // 用户自己点了停止（partial）不算异常
+    if (!partial) warnOutcome(job.id, job.outcome, meta.chat?.label);
 }
 
 async function resolveConflict(job, parsed, reason) {
@@ -1001,6 +1040,7 @@ async function resolveConflict(job, parsed, reason) {
         }
         await finalizeInto(job, parsed, 'normal');
         await ackJob(job.id);
+        warnOutcome(job.id, job.outcome, job.meta.chat?.label);
     } else if (result === (POPUP_RESULT.CUSTOM1 ?? 1001)) {
         await ackJob(job.id);
     }
@@ -1158,6 +1198,7 @@ async function startReattach(job) {
             if (status?.data && status.data.state !== 'running' && state.received >= status.data.length) {
                 job.finishedAt = status.data.finishedAt;
                 job.headAt = status.data.headAt;
+                job.outcome = status.data.outcome ?? null;
                 break;
             }
             if (Date.now() - lastData > 30 * 60_000) throw new Error('网络长时间不可用');
@@ -1336,6 +1377,7 @@ function addSettingsPanel() {
                     <div id="bggen_status" class="bggen-status"></div>
                     <label class="checkbox_label"><input type="checkbox" id="bggen_enabled"> 启用后台生成（关闭网页、锁屏、断网后继续生成）</label>
                     <label class="checkbox_label"><input type="checkbox" id="bggen_notify"> 补写回复时显示提示</label>
+                    <label class="checkbox_label"><input type="checkbox" id="bggen_warn_outcome"> 回复被截断 / 报错 / 被拦截时提示原因</label>
                     <h4>待处理的后台回复</h4>
                     <div id="bggen_jobs"></div>
                     <div class="menu_button" id="bggen_refresh">刷新</div>
@@ -1345,10 +1387,13 @@ function addSettingsPanel() {
         </div>`);
     const enabled = document.getElementById('bggen_enabled');
     const notify = document.getElementById('bggen_notify');
+    const warn = document.getElementById('bggen_warn_outcome');
     enabled.checked = !!settings.enabled;
     notify.checked = !!settings.notify;
+    warn.checked = !!settings.warnOutcome;
     enabled.addEventListener('change', () => { settings.enabled = enabled.checked; ST.saveSettingsDebounced(); });
     notify.addEventListener('change', () => { settings.notify = notify.checked; ST.saveSettingsDebounced(); });
+    warn.addEventListener('change', () => { settings.warnOutcome = warn.checked; ST.saveSettingsDebounced(); });
     document.getElementById('bggen_refresh').addEventListener('click', () => checkPendingJobs());
     renderStatus();
     renderJobs();

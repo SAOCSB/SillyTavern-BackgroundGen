@@ -35,7 +35,7 @@ git clone https://github.com/SAOCSB/SillyTavern-BackgroundGen-Server
 enableServerPlugins: true
 ```
 
-**重启 SillyTavern**。启动日志里出现 `[bg-gen] v1.0.0 ready` 就说明插件加载成功。
+**重启 SillyTavern**。启动日志里出现 `[bg-gen] v1.1.0 ready` 就说明插件加载成功。
 
 ### 2. 安装本扩展
 
@@ -53,6 +53,13 @@ https://github.com/SAOCSB/SillyTavern-BackgroundGen
 
 - **启用后台生成**：关掉后完全按原版方式生成。
 - **补写回复时显示提示**：关闭页面期间生成的回复被写入时弹出提示。
+- **回复被截断 / 报错 / 被拦截时提示原因**（v1.1.0 起，需要服务端插件 v1.1.0）：SillyTavern 自己不处理返回流里的结束原因，回复中途断掉时只会默默留下半截内容。服务端插件会解析返回流，遇到下面这些情况时弹窗说明原因，同时写进 SillyTavern 的日志：
+  - 达到最大输出长度（Claude `max_tokens` / OpenAI `length` / Gemini `MAX_TOKENS`）
+  - 模型主动结束（Claude `refusal`）、内容过滤（OpenAI `content_filter`、Gemini `SAFETY` 等）
+  - 上游在流里报错（例如 Claude 的 `overloaded_error`）
+  - 连接在输出途中断开（Claude 流没有收到 `message_stop`）
+
+  只对流式请求有效：非流式的 Claude 请求，SillyTavern 返回给页面时已经去掉了结束原因。
 - **待处理的后台回复**：列出还没写入聊天的后台结果，可以手动丢弃。
 
 ## 工作原理
