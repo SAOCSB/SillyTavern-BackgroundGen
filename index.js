@@ -973,8 +973,18 @@ async function applyJob(job, { partial = null } = {}) {
         if (partial) {
             parsed = partial;
         } else {
-            const { head, bytes } = await fetchJobBytes(job.id);
-            parsed = await parseResult(meta, head, bytes);
+            let fetched;
+            try {
+                fetched = await fetchJobBytes(job.id);
+            } catch (error) {
+                if (error instanceof LostError) return;
+                // 取结果时断网 / 超时：结果仍在服务器上，不能当成生成失败去确认（确认后服务器会删除结果）。
+                // 不确认就会留在待处理列表里，网络恢复、页面回到前台或 30 秒兜底检查时自动重试
+                console.warn(LOG, 'fetch result failed, will retry', error);
+                toastr.warning(`「${meta.chat?.label ?? ''}」的后台回复暂时取不回来，网络恢复后会自动补上。`, '后台生成', { preventDuplicates: true });
+                return;
+            }
+            parsed = await parseResult(meta, fetched.head, fetched.bytes);
         }
     } catch (error) {
         if (error instanceof LostError) return;
@@ -1492,6 +1502,7 @@ function registerEvents() {
     window.addEventListener('online', () => {
         wakeAll();
         for (const job of activeJobs.values()) job.nudge();
+        scheduleCheck(800);
     });
     document.addEventListener('keydown', blockKeys, { capture: true });
 }
