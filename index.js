@@ -547,7 +547,30 @@ class RelayJob {
             this.ack();
             return;
         }
-        setTimeout(() => this.ack(), ACK_FALLBACK_MS);
+        setTimeout(() => this.settle(), ACK_FALLBACK_MS);
+    }
+
+    /**
+     * 流结束一段时间后仍未确认：只有回复确实存进聊天才确认，否则保留服务器上的结果。
+     * 正常流程里酒馆收尾（MESSAGE_RECEIVED）后会马上保存，由 onChatSaved 确认，走不到这里；
+     * 走到这里说明保存没成功，或者酒馆根本没有把这条回复放进聊天
+     */
+    settle() {
+        if (this.acked) return;
+        const here = sameChat(this.meta.chat);
+        if (this.doneMarked && here) {
+            // 酒馆已经收尾：再存一次，保存成功后由 onChatSaved 确认；保存失败就不确认
+            ST.saveChatConditional?.();
+            return;
+        }
+        if (here && isGenerating()) {
+            // 酒馆还在收尾（后处理较慢）：过一会儿再看
+            setTimeout(() => this.settle(), ACK_FALLBACK_MS);
+            return;
+        }
+        // 回复没有进入聊天（比如生成途中切走了聊天）：交给补写流程，打开该聊天时核对后再写入
+        activeJobs.delete(this.id);
+        scheduleCheck(0);
     }
 
     /** 给正在生成的消息打标记，便于页面意外关闭后识别「半截」消息 */
@@ -988,8 +1011,11 @@ async function applyJob(job, { partial = null } = {}) {
         }
     } catch (error) {
         if (error instanceof LostError) return;
+        // 解析时抛出异常：重试不会变好，但确认会让服务器删掉唯一的副本。保留结果，交给用户在设置面板里丢弃
         console.warn(LOG, 'parse failed', error);
-        parsed = { error: error.message };
+        deferred.add(job.id);
+        toastr.error(`「${meta.chat?.label ?? ''}」的后台回复解析失败：${error.message}。结果仍保留在服务器上，可在扩展设置的「待处理的后台回复」里丢弃。`, '后台生成', { timeOut: 15000 });
+        return;
     }
 
     if (parsed.error) {
