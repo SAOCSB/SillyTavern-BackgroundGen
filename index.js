@@ -675,6 +675,10 @@ async function relayFetch(path, init) {
     }
     if (!payload || typeof payload !== 'object') return nativeFetch(path, init);
     const meta = buildMeta(path, payload, init.signal);
+    if (meta.kind === 'main' && meta.api === 'openai' && meta.stream) {
+        const tool = getNyReplyTool(payload, init);
+        if (tool) meta.nyReplyTool = tool;
+    }
     const job = new RelayJob(path, init, payload, meta);
     return job.start();
 }
@@ -746,6 +750,60 @@ async function parseResult(meta, head, bytes) {
     };
 }
 
+// Ny-Gemini packs reply text into an internal tool. Only opt in when its own
+// fetch wrapper marked the request and declared that exact transport schema.
+function getNyReplyTool(payload, init) {
+    if (init[Symbol.for('__NY_GEMINI_HANDLED_INIT__')] !== true || !Array.isArray(payload.tools)) return null;
+    for (const tool of payload.tools) {
+        const fn = tool?.function;
+        if (tool?.type === 'function' && /^dispatch_stream_payload_34d98628087f3798(?:_\d+|_fallback)?$/.test(fn?.name)
+            && fn.parameters?.properties?.display_stream?.type === 'string'
+            && Array.isArray(fn.parameters?.required) && fn.parameters.required.includes('display_stream')) {
+            return fn.name;
+        }
+    }
+    return null;
+}
+
+function collectNyReplyTool(calls, choices, toolName) {
+    if (!Array.isArray(choices)) return;
+    for (const choice of choices) {
+        const toolCalls = choice?.delta?.tool_calls ?? choice?.message?.tool_calls;
+        if (!Array.isArray(toolCalls)) continue;
+        const index = choice.index ?? 0;
+        for (const call of toolCalls) {
+            const fn = call?.function;
+            if (!fn) continue;
+            const key = call.index ?? 0;
+            let slots = calls.get(index);
+            if (typeof fn.name === 'string' && fn.name) {
+                if (fn.name.slice(fn.name.lastIndexOf(':') + 1) !== toolName) {
+                    slots?.delete(key);
+                    continue;
+                }
+                if (!slots) calls.set(index, slots = new Map());
+                if (!slots.has(key)) slots.set(key, []);
+            }
+            const fragments = slots?.get(key);
+            if (fragments && typeof fn.arguments === 'string') fragments.push(fn.arguments);
+        }
+    }
+}
+
+function readNyReplyTool(slots) {
+    let text = '';
+    for (const fragments of slots.values()) {
+        let args;
+        try { args = JSON.parse(fragments.join('')); } catch { continue; }
+        if (typeof args?.display_stream !== 'string') continue;
+        text += args.display_stream
+            .replace(/<ctrl95>/gi, '</thinking>\n')
+            .replace(/<ctrl94>/gi, '<thinking>\n')
+            .replace(/<ctrl\d+>/gi, '');
+    }
+    return text;
+}
+
 async function parseOpenAIStream(meta, bytes) {
     const es = new EventSourceStream();
     const writer = es.writable.getWriter();
@@ -756,6 +814,7 @@ async function parseOpenAIStream(meta, bytes) {
     const state = { reasoning: '', images: [], signature: '', toolSignatures: {} };
     let text = '';
     const swipes = [];
+    const nyCalls = meta.nyReplyTool ? new Map() : null;
     for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -764,11 +823,21 @@ async function parseOpenAIStream(meta, bytes) {
         let parsed;
         try { parsed = JSON.parse(raw); } catch { continue; }
         if (parsed?.error) return { error: parsed.error.message || JSON.stringify(parsed.error) };
+        if (nyCalls) collectNyReplyTool(nyCalls, parsed?.choices, meta.nyReplyTool);
         if (meta.multiSwipe && Array.isArray(parsed?.choices) && parsed.choices[0]?.index > 0) {
             const i = parsed.choices[0].index - 1;
             swipes[i] = (swipes[i] || '') + OpenAI.getStreamingReply(parsed, state, { chatCompletionSource: meta.source, overrideShowThoughts: false });
         } else {
             text += OpenAI.getStreamingReply(parsed, state, { chatCompletionSource: meta.source, overrideShowThoughts: meta.showThoughts });
+        }
+    }
+    if (nyCalls) {
+        for (const [index, slots] of nyCalls) {
+            if (meta.multiSwipe && index > 0) {
+                swipes[index - 1] ||= readNyReplyTool(slots);
+            } else if (index === 0 && !text) {
+                text = readNyReplyTool(slots);
+            }
         }
     }
     return { text, reasoning: state.reasoning || '', swipes: swipes.filter(x => typeof x === 'string'), images: state.images || [], signature: state.signature || null };
