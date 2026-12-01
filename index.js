@@ -217,7 +217,7 @@ function sameChat(ref) {
 
 // ------------------------------------------------------------------ meta (what is this request?)
 
-function buildMeta(path, payload) {
+function buildMeta(path, payload, signal) {
     const isCC = path === CC_PATH;
     const meta = {
         v: 1,
@@ -241,12 +241,13 @@ function buildMeta(path, payload) {
     let isMain = false;
     if (fresh && chatRef && MAIN_TYPES.has(gen.type)) {
         if (isCC) {
-            // 必须正是 SillyTavern 刚为这次生成组装的那个请求（脚本 / 插件自己发的请求不算）
+            // 流式主回复携带 SillyTavern 当前流处理器的 signal，即使预设脚本重组了消息。
             isMain = meta.type === gen.type
                 && !!prep && prep.api === 'openai' && prep.type === meta.type
-                && prep.n === (Array.isArray(payload.messages) ? payload.messages.length : -1)
                 && prep.stream === meta.stream
-                && (!meta.stream || (sp && sp.messageId === -1));
+                && (meta.stream
+                    ? sp?.messageId === -1 && signal != null && signal === sp.abortController?.signal
+                    : prep.n === (Array.isArray(payload.messages) ? payload.messages.length : -1));
         } else if (path === '/api/backends/text-completions/generate') {
             isMain = !!prep && prep.api === 'textgen' && prep.promptLength === String(payload.prompt ?? '').length
                 && (meta.stream ? !!(sp && sp.messageId === -1 && sp.type === gen.type) : !sp);
@@ -673,7 +674,7 @@ async function relayFetch(path, init) {
         return nativeFetch(path, init);
     }
     if (!payload || typeof payload !== 'object') return nativeFetch(path, init);
-    const meta = buildMeta(path, payload);
+    const meta = buildMeta(path, payload, init.signal);
     const job = new RelayJob(path, init, payload, meta);
     return job.start();
 }

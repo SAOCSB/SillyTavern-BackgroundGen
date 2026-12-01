@@ -75,6 +75,7 @@ https://github.com/SAOCSB/SillyTavern-BackgroundGen
 - Chat Completion 经过完整测试；Text Completion / KoboldAI / NovelAI 的断线续传走同一套机制，但「关页面后补写」这部分还没有充分测试，欢迎反馈。
 - 支持普通生成、重新生成、滑动（swipe）、继续、流式与非流式、群聊、思维链。
 - 不修改提示词，与其他扩展、预设、角色卡互不干扰。开发时与酒馆助手（JS-Slash-Runner）、小白X（LittleWhiteBox）、记忆增强（st-memory-enhancement）等扩展同时加载测试过。
+- 流式 Chat Completion 通过 SillyTavern 当前流式处理器的 `AbortSignal` 区分主回复和辅助请求。预设脚本可以重组 `messages`，但转发 `fetch` 时须保留原来的 `signal`。
 
 ## 已知限制
 
